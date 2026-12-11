@@ -29,6 +29,7 @@ score_client 勾连器（GUI 版）
 
 import importlib.util
 import inspect
+import json
 import os
 import random
 import subprocess
@@ -370,6 +371,56 @@ def is_remote_peer(key):
 
 
 # ============================================================
+#  集成模式：不 import、不 hook，直接把 score_client.py 当命令行程序跑
+#  score_client.py 自带 `python score_client.py 姓名 分数` 入口，
+#  stdout 输出一行 JSON，集成模式解析这行 JSON 得到结果。
+# ============================================================
+CLI_TIMEOUT = 20.0        # 单个子进程最长等待（秒）
+CLI_EXTRA_ARGS = []       # 需要额外参数时可在这里加
+
+
+def run_client_cli(client_path, name, score, timeout=None):
+    """子进程运行 score_client.py 的命令行模式，返回它输出的 JSON 字典。
+
+    不修改、不 import 目标文件，目标进程崩溃/挂死都不会影响本程序。
+    """
+    timeout = CLI_TIMEOUT if timeout is None else timeout
+    cmd = [sys.executable, client_path, str(name), str(score)] + list(CLI_EXTRA_ARGS)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=timeout, creationflags=flags)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "msg": "集成模式超时：%.0f 秒内子进程没有返回" % timeout,
+                "error": "timeout"}
+    except Exception as e:
+        return {"ok": False, "msg": "集成模式启动失败：%s: %s" % (type(e).__name__, e),
+                "error": "spawn_failed"}
+
+    out = console_text(proc.stdout or b"").strip()
+    err = console_text(proc.stderr or b"").strip()
+    line = ""
+    for part in reversed(out.splitlines()):
+        if part.strip():
+            line = part.strip()
+            break
+    if not line:
+        msg = "集成模式：子进程无输出（退出码 %s）" % proc.returncode
+        if err:
+            msg += "；stderr：" + err[-300:]
+        return {"ok": False, "msg": msg, "error": "no_output"}
+    try:
+        data = json.loads(line)
+    except Exception:
+        return {"ok": False, "msg": "集成模式：输出不是 JSON：%r" % line[:200],
+                "error": "bad_reply"}
+    if not isinstance(data, dict):
+        return {"ok": False, "msg": "集成模式：输出不是 JSON 对象：%r" % (data,),
+                "error": "bad_reply"}
+    return data
+
+
+# ============================================================
 #  GUI
 # ============================================================
 class App:
@@ -384,12 +435,17 @@ class App:
         self.loading = False
         self.stats = {"ok": 0, "fail": 0, "skip": 0}
 
+        # 运行模式开关
+        self.var_integration = tk.BooleanVar(value=False)   # 集成模式：子进程直跑，不 import
+
         # 网络监测（连接级）状态
         self.var_net_all = tk.BooleanVar(value=False)     # 包含所有进程
         self.var_net_auto = tk.BooleanVar(value=False)    # 提交时自动监测
         self._mon_stop = threading.Event()
         self._mon_thread = None
         self._mon_auto = False
+        self._mon_include_all = False
+        self._mon_session = 0
         self._net_panel = None
         self._net_text = None
         self._net_endpoints = set()
@@ -468,19 +524,27 @@ class App:
         self._mk_entry(r2, self.var_func, width=16).pack(side="left", ipady=4)
         self.btn_load = self._mk_btn(r2, "加载模块", self._on_load, "accent")
         self.btn_load.pack(side="left", padx=(10, 0))
+
+        r3 = tk.Frame(card, bg=C_CARD)
+        r3.pack(fill="x", pady=(6, 0))
         self.var_sim = tk.BooleanVar(value=False)
-        tk.Checkbutton(r2, text="模拟模式（不需要模块）", variable=self.var_sim,
+        tk.Checkbutton(r3, text="模拟模式（不需要模块）", variable=self.var_sim,
                        bg=C_CARD, fg=C_TEXT, font=FONT, activebackground=C_CARD,
-                       selectcolor="white", cursor="hand2").pack(side="left", padx=(16, 0))
+                       selectcolor="white", cursor="hand2").pack(side="left")
         self.var_dry = tk.BooleanVar(value=False)
-        tk.Checkbutton(r2, text="只打印不提交", variable=self.var_dry,
+        tk.Checkbutton(r3, text="只打印不提交", variable=self.var_dry,
+                       bg=C_CARD, fg=C_TEXT, font=FONT, activebackground=C_CARD,
+                       selectcolor="white", cursor="hand2").pack(side="left", padx=(12, 0))
+        tk.Checkbutton(r3, text="集成模式（子进程直跑，不 import）",
+                       variable=self.var_integration,
                        bg=C_CARD, fg=C_TEXT, font=FONT, activebackground=C_CARD,
                        selectcolor="white", cursor="hand2").pack(side="left", padx=(12, 0))
 
         self.lbl_mod = tk.Label(card, text="模块状态：未加载", bg=C_CARD, fg=C_MUTED,
                                 font=FONT_S, anchor="w")
         self.lbl_mod.pack(fill="x", pady=(4, 0))
-        tk.Label(card, text="路径可填 .py 文件，也可填它所在文件夹；加载失败不影响模拟模式。",
+        tk.Label(card, text="路径可填 .py 文件，也可填它所在文件夹；集成模式直接跑该文件，"
+                            "不加载模块；加载失败不影响模拟模式。",
                  bg=C_CARD, fg=C_MUTED, font=FONT_S, anchor="w").pack(fill="x")
 
         # ---- 底部说明与操作条（先占住底部，窗口再小按钮也不会被挤出可视区） ----
@@ -793,14 +857,30 @@ class App:
         self._net_summary("")
 
     def _start_net_monitor(self, include_all=False, auto=False):
-        if self._mon_thread is not None and self._mon_thread.is_alive():
-            self._mon_auto = self._mon_auto or auto
-            return False
+        thread = self._mon_thread
+        if thread is not None and thread.is_alive():
+            if (not self._mon_stop.is_set()) and self._mon_include_all == include_all:
+                self._mon_auto = self._mon_auto or auto
+                return False
+            # 旧监测正在停止、或范围不同（集成模式要看子进程）：等它退干净再重开
+            self._mon_stop.set()
+            try:
+                thread.join(timeout=2.5)
+            except Exception:
+                pass
+            if thread.is_alive():
+                self._mon_auto = self._mon_auto or auto
+                self._log_text("已有网络监测在运行（%s），本次沿用"
+                               % ("全部进程" if self._mon_include_all else "仅本进程"), "warn")
+                return False
         self._mon_auto = auto
+        self._mon_include_all = include_all
+        self._mon_session += 1
+        session = self._mon_session
         self._net_endpoints = set()
         self._mon_stop.clear()
         self._mon_thread = threading.Thread(target=self._monitor_worker,
-                                            args=(include_all, os.getpid()),
+                                            args=(include_all, os.getpid(), session),
                                             daemon=True)
         self._mon_thread.start()
         self._net_panel_status("监测中…", C_GREEN)
@@ -871,15 +951,15 @@ class App:
                           % (len(endpoints), "、".join(shown), more))
 
     # ---------------- 网络监测：后台采样 ----------------
-    def _monitor_worker(self, include_all, pid):
+    def _monitor_worker(self, include_all, pid, session):
         try:
             prev = snapshot_conns(pid=pid, include_all=include_all)
         except Exception as e:
-            self.q.put(("net_raw", "首次采样失败：%s: %s"
+            self.q.put(("net_raw", session, "首次采样失败：%s: %s"
                         % (type(e).__name__, e), "err"))
-            self.q.put(("net_done",))
+            self.q.put(("net_done", session))
             return
-        self.q.put(("net_raw", "已建立基线：当前连接 %d 条（监听类不计入结论）"
+        self.q.put(("net_raw", session, "已建立基线：当前连接 %d 条（监听类不计入结论）"
                     % len(prev), "info"))
         while not self._mon_stop.is_set():
             time.sleep(MONITOR_INTERVAL)
@@ -888,12 +968,12 @@ class App:
             try:
                 cur = snapshot_conns(pid=pid, include_all=include_all)
             except Exception as e:
-                self.q.put(("net_raw", "采样失败：%s: %s" % (type(e).__name__, e), "err"))
+                self.q.put(("net_raw", session, "采样失败：%s: %s" % (type(e).__name__, e), "err"))
                 continue
             for ev in diff_conns(prev, cur):
-                self.q.put(("net_evt",) + ev)
+                self.q.put(("net_evt", session) + ev)
             prev = cur
-        self.q.put(("net_done",))
+        self.q.put(("net_done", session))
 
     # ---------------- 网络事件（主线程处理） ----------------
     def _on_net_event(self, kind, key, old_state, new_state):
@@ -1034,11 +1114,19 @@ class App:
 
         simulate = bool(self.var_sim.get())
         dry = bool(self.var_dry.get())
-        if not simulate and not dry and self.fn is None:
+        integration = bool(self.var_integration.get())
+        client_path = None
+        if integration:
+            client_path, err = resolve_client_path(self.var_path.get())
+            if err:
+                messagebox.showerror("集成模式：路径不对", err)
+                return
+        if not simulate and not dry and not integration and self.fn is None:
             messagebox.showerror(
                 "无法开始",
                 "还没加载 score_client.py。\n\n"
                 "· 手上有模块：在顶部填路径，点「加载模块」；\n"
+                "· 想原样跑它：勾选「集成模式」（子进程直跑，不 import）；\n"
                 "· 暂时没有模块：勾选「模拟模式」先把流程试通。")
             return
 
@@ -1057,15 +1145,25 @@ class App:
             flags.append("模拟模式")
         if dry:
             flags.append("dry-run")
+        if integration:
+            flags.append("集成模式")
         self._log_text("—— 开始提交，共 %d 条%s ——"
                        % (len(tasks), ("（%s）" % "、".join(flags)) if flags else ""), "info")
 
+        if integration and not simulate and not dry:
+            self._log_text("集成模式：直接以子进程运行 %s 的命令行模式（不 import）" % client_path,
+                           "info")
+
         if self.var_net_auto.get():
-            self._start_net_monitor(include_all=bool(self.var_net_all.get()), auto=True)
+            need_all = bool(self.var_net_all.get()) or integration
+            if integration and need_all and not self.var_net_all.get():
+                self._log_text("集成模式：子进程的连接属于子进程，网络监测已自动切到「包含所有进程」",
+                               "info")
+            self._start_net_monitor(include_all=need_all, auto=True)
 
         self.worker = threading.Thread(
             target=self._run_tasks,
-            args=(list(tasks), delay, simulate, dry),
+            args=(list(tasks), delay, simulate, dry, integration, client_path),
             daemon=True)
         self.worker.start()
 
@@ -1078,7 +1176,7 @@ class App:
         self.btn_stop.config(state="normal" if running else "disabled")
 
     # ---------------- 后台提交 ----------------
-    def _run_tasks(self, tasks, delay, simulate, dry):
+    def _run_tasks(self, tasks, delay, simulate, dry, integration=False, client_path=None):
         fn = self.fn
         fn_name = self.fn_name or "submit_score"
         total = len(tasks)
@@ -1098,9 +1196,15 @@ class App:
                 try:
                     if simulate:
                         desc, result = "模拟", mock_submit(name, score)
+                    elif integration:
+                        result = run_client_cli(client_path, name, score)
+                        desc = "集成"
                     else:
                         desc, result = invoke(fn, fn_name, name, score)
                     ok, msg = normalize_result(result)
+                    if isinstance(result, dict) and result.get("best") is not None:
+                        msg += "（本次 %s / 最好 %s）" % (result.get("score"),
+                                                       result.get("best"))
                     tag = "ok" if ok else "err"
                     self.q.put(("log", prefix_txt + ("OK  %s" % msg if ok else "FAIL  %s" % msg), tag))
                     self.q.put(("stat", "ok" if ok else "fail"))
@@ -1149,12 +1253,15 @@ class App:
                            % (self.stats["ok"], self.stats["fail"], self.stats["skip"]),
                            "info")
         elif kind == "net_evt":
-            self._on_net_event(item[1], item[2], item[3], item[4])
+            if item[1] == self._mon_session:
+                self._on_net_event(item[2], item[3], item[4], item[5])
         elif kind == "net_raw":
-            self._net_append(item[1], item[2])
-            self._log_text("网络监测：" + item[1], "info")
+            if item[1] == self._mon_session:
+                self._net_append(item[2], item[3])
+                self._log_text("网络监测：" + item[2], "info")
         elif kind == "net_done":
-            self._on_net_done()
+            if item[1] == self._mon_session:
+                self._on_net_done()
 
     # ---------------- 小工具 ----------------
     def _refresh_stats(self):
