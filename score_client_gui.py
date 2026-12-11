@@ -106,6 +106,38 @@ def resolve_client_path(raw):
     return p, None
 
 
+def find_default_client():
+    """在常见位置自动找 score_client.py，找不到返回 None。"""
+    candidates = []
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        candidates.append(os.path.join(here, "score_client.py"))
+    except Exception:
+        pass
+    try:
+        candidates.append(os.path.join(os.getcwd(), "score_client.py"))
+    except Exception:
+        pass
+    try:
+        home = os.path.expanduser("~")
+        candidates.append(os.path.join(home, "Documents", "score_client.py"))
+        candidates.append(os.path.join(home, "Desktop", "score_client.py"))
+    except Exception:
+        pass
+    seen = set()
+    for path in candidates:
+        key = os.path.normcase(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if os.path.isfile(path):
+                return os.path.abspath(path)
+        except Exception:
+            continue
+    return None
+
+
 def load_module_from_file(path):
     """按文件路径加载模块（不依赖 sys.path 里是否已有同名模块）。"""
     folder = os.path.dirname(os.path.abspath(path))
@@ -446,6 +478,7 @@ class App:
         self._mon_auto = False
         self._mon_include_all = False
         self._mon_session = 0
+        self._mon_sample = threading.Event()
         self._net_panel = None
         self._net_text = None
         self._net_endpoints = set()
@@ -512,6 +545,9 @@ class App:
         tk.Label(r1, text="score_client.py：", bg=C_CARD, fg=C_TEXT,
                  font=FONT_B).pack(side="left")
         self.var_path = tk.StringVar()
+        default_client = find_default_client()
+        if default_client:
+            self.var_path.set(default_client)
         self._mk_entry(r1, self.var_path, width=30).pack(
             side="left", fill="x", expand=True, padx=(0, 8), ipady=4)
         self._mk_btn(r1, "浏览文件", self._pick_file).pack(side="left", padx=3)
@@ -879,6 +915,7 @@ class App:
         session = self._mon_session
         self._net_endpoints = set()
         self._mon_stop.clear()
+        self._mon_sample.clear()
         self._mon_thread = threading.Thread(target=self._monitor_worker,
                                             args=(include_all, os.getpid(), session),
                                             daemon=True)
@@ -962,7 +999,9 @@ class App:
         self.q.put(("net_raw", session, "已建立基线：当前连接 %d 条（监听类不计入结论）"
                     % len(prev), "info"))
         while not self._mon_stop.is_set():
-            time.sleep(MONITOR_INTERVAL)
+            # 平时按固定间隔采样；任务结束时会被立刻叫醒补采
+            self._mon_sample.wait(timeout=MONITOR_INTERVAL)
+            self._mon_sample.clear()
             if self._mon_stop.is_set():
                 break
             try:
@@ -973,6 +1012,13 @@ class App:
             for ev in diff_conns(prev, cur):
                 self.q.put(("net_evt", session) + ev)
             prev = cur
+        # 停止前再补一次采样：本地/局域网的短连接可能只活几十毫秒
+        try:
+            cur = snapshot_conns(pid=pid, include_all=include_all)
+            for ev in diff_conns(prev, cur):
+                self.q.put(("net_evt", session) + ev)
+        except Exception:
+            pass
         self.q.put(("net_done", session))
 
     # ---------------- 网络事件（主线程处理） ----------------
@@ -1119,7 +1165,17 @@ class App:
         if integration:
             client_path, err = resolve_client_path(self.var_path.get())
             if err:
-                messagebox.showerror("集成模式：路径不对", err)
+                auto = find_default_client()
+                if auto:
+                    client_path, err = auto, None
+                    self.var_path.set(auto)
+                    self._log_text("集成模式：自动找到 score_client.py → %s" % auto, "info")
+            if err:
+                messagebox.showerror(
+                    "集成模式：路径不对",
+                    err + "\n\n提示：\n"
+                    "· 把 score_client.py 放到本程序同目录后重新打开，会自动填好；\n"
+                    "· 或者点「浏览文件」选中它（选它所在文件夹也可以）。")
                 return
         if not simulate and not dry and not integration and self.fn is None:
             messagebox.showerror(
@@ -1216,6 +1272,8 @@ class App:
                         self.q.put(("log", tb, "err"))
                     self.q.put(("stat", "fail"))
 
+            if self._mon_thread is not None and self._mon_thread.is_alive():
+                self._mon_sample.set()      # 叫监测线程立刻补采一次
             if delay > 0 and i < total:
                 deadline = time.time() + delay
                 while time.time() < deadline and not self.stop_evt.is_set():
